@@ -1,19 +1,36 @@
 {
   "name": "barber-booking",
   "version": "1.0.0",
-  "description": "Barber appointment booking app",
+  "description": "Online barber appointment booking app with real-time availability, bilingual UI (Albanian/English) and a password-protected admin dashboard.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "seed": "node seed.js",
+    "test": "node --test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OrlandoPerhati/barber-booking.git"
+  },
+  "homepage": "https://haircuttime.onrender.com",
+  "keywords": [
+    "booking",
+    "appointments",
+    "barber",
+    "express",
+    "mongodb",
+    "mongoose",
+    "server-sent-events"
+  ],
+  "author": "Orlando Perhati",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
   },
   "dependencies": {
-    "cors": "^2.8.5",
-    "dotenv": "^16.3.1",
-    "express": "^4.18.2",
-    "mongodb": "^5.7.0",
-    "mongoose": "^8.19.1"
-  },
-  "engines": {
-    "node": ">=18"
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "mongoose": "^9.13.6"
   }
 }

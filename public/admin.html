@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Admin - Takimet</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <style>
     :root {
       --ink: #f6efe1;
@@ -742,7 +743,7 @@
         confirmPassword: 'Konfirmo fjalëkalimin',
         savePassword: 'Ruaj fjalëkalimin',
         passwordMismatch: 'Fjalëkalimet nuk përputhen.',
-        passwordTooShort: 'Fjalëkalimi i ri duhet të ketë të paktën 6 karaktere.',
+        passwordTooShort: 'Fjalëkalimi i ri duhet të ketë të paktën 8 karaktere.',
         passwordChanged: 'Fjalëkalimi u ndryshua me sukses!',
         passwordFailed: 'Ndryshimi i fjalëkalimit dështoi.',
         deniSchedule: 'Orari i Denit',
@@ -794,7 +795,7 @@
         confirmPassword: 'Confirm password',
         savePassword: 'Save password',
         passwordMismatch: 'Passwords do not match.',
-        passwordTooShort: 'New password must be at least 6 characters.',
+        passwordTooShort: 'New password must be at least 8 characters.',
         passwordChanged: 'Password changed successfully!',
         passwordFailed: 'Password change failed.',
         deniSchedule: "Deni's Schedule",
@@ -1091,7 +1092,7 @@
       const newPassword = newPasswordInput.value;
       const confirmPassword = confirmPasswordInput.value;
 
-      if (newPassword.length < 6) {
+      if (newPassword.length < 8) {
         setSettingsFeedback(t('passwordTooShort'), 'error');
         return;
       }

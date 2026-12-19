@@ -1,6 +1,22 @@
+# Dependencies
 node_modules/
+
+# Environment / secrets
 .env
-server.log
+.env.*
+!.env.example
+
+# Logs & runtime files
+*.log
 server.err
 server.pid
 npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Tool output
+.playwright-mcp/

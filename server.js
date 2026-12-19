@@ -1,69 +1,111 @@
+require('dotenv').config({ quiet: true });
+process.env.TZ = process.env.TZ || 'Europe/Tirane';
+
 const express = require('express');
-const cors = require('cors');
 const mongoose = require('mongoose');
 const path = require('path');
 const crypto = require('crypto');
-require('dotenv').config();
+const {
+  BARBERS,
+  SLOT_LENGTH_MINUTES,
+  Appointment,
+  addMinutes,
+  buildRange,
+  ensureSlots,
+  validateSlot,
+  normalizeCustomerName
+} = require('./lib/appointments');
+const { rateLimit } = require('./lib/rate-limit');
 
-process.env.TZ = process.env.TZ || 'Europe/Tirane';
-
-const app = express();
 const port = Number(process.env.PORT || 3000);
-const BARBERS = ['deni', 'cerri'];
-const BUSINESS_START_HOUR = 9;
-const BUSINESS_END_HOUR = 21;
-const SLOT_MINUTES = [0, 30];
-const BOOKING_WINDOW_DAYS = 7;
+const isProduction = process.env.NODE_ENV === 'production';
 const ADMIN_COOKIE = 'barber_admin';
 const ADMIN_PASSWORD_KEY = 'adminPasswordHash';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
-const COOKIE_SECRET = process.env.COOKIE_SECRET;
-const mongoURI = process.env.MONGODB_URI;
+const ADMIN_SESSION_HOURS = 12;
+const MIN_PASSWORD_LENGTH = 8;
+const SLOT_REFRESH_MS = 10 * 60 * 1000;
+const { ADMIN_PASSWORD, COOKIE_SECRET, MONGODB_URI } = process.env;
 
-app.set('trust proxy', 1);
-
-if (!mongoURI) {
-  throw new Error('Missing MONGODB_URI in environment');
+if (!MONGODB_URI) {
+  throw new Error('Missing MONGODB_URI in environment (see .env.example)');
 }
 
 if (!ADMIN_PASSWORD || !COOKIE_SECRET) {
-  throw new Error('Missing ADMIN_PASSWORD or COOKIE_SECRET in environment');
+  throw new Error('Missing ADMIN_PASSWORD or COOKIE_SECRET in environment (see .env.example)');
 }
 
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: false }));
-
-mongoose.connect(mongoURI)
-  .then(() => console.log('Connected to MongoDB'))
-  .catch(err => console.error('MongoDB connection error:', err));
-
-const appointmentSchema = new mongoose.Schema({
-  barber: String,
-  start: Date,
-  end: Date,
-  customer: String
-});
-
-appointmentSchema.index({ barber: 1, start: 1 }, { unique: true });
-
-const Appointment = mongoose.model('Appointment', appointmentSchema);
 const settingSchema = new mongoose.Schema({
   key: { type: String, unique: true },
   value: String,
   updatedAt: Date
 });
 const Setting = mongoose.model('Setting', settingSchema);
-const eventClients = new Set();
 
-function timingSafeStringEqual(a, b) {
-  const left = Buffer.from(String(a));
-  const right = Buffer.from(String(b));
+const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 
-  if (left.length !== right.length) {
-    return false;
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+app.use(express.json({ limit: '10kb' }));
+app.use(express.urlencoded({ extended: false, limit: '10kb' }));
+app.use((req, res, next) => {
+  req.body = req.body || {}; // Express 5 leaves body undefined when nothing was parsed
+  next();
+});
+
+const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many login attempts. Try again later.' });
+const bookingLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  message: 'Too many bookings from this device. Try again later.',
+  skip: req => isAdmin(req)
+});
+
+/* ---------- Slot generation (throttled: at most once per SLOT_REFRESH_MS) ---------- */
+
+let lastSlotRefresh = 0;
+let lastSlotRefreshDay = '';
+let slotRefreshPromise = null;
+
+function refreshSlots() {
+  const now = Date.now();
+  const today = new Date().toDateString();
+
+  if (now - lastSlotRefresh < SLOT_REFRESH_MS && today === lastSlotRefreshDay) {
+    return Promise.resolve();
   }
 
+  if (!slotRefreshPromise) {
+    slotRefreshPromise = ensureSlots()
+      .then(() => {
+        lastSlotRefresh = Date.now();
+        lastSlotRefreshDay = today;
+      })
+      .finally(() => {
+        slotRefreshPromise = null;
+      });
+  }
+
+  return slotRefreshPromise;
+}
+
+async function findAppointmentsInWindow(filter = {}) {
+  await refreshSlots();
+  const { rangeStart, rangeEnd } = buildRange();
+  return Appointment.find({ ...filter, start: { $gte: rangeStart, $lt: rangeEnd } })
+    .sort({ barber: 1, start: 1 });
+}
+
+/* ---------- Passwords ---------- */
+
+function timingSafeStringEqual(a, b) {
+  const left = crypto.createHash('sha256').update(String(a)).digest();
+  const right = crypto.createHash('sha256').update(String(b)).digest();
   return crypto.timingSafeEqual(left, right);
 }
 
@@ -91,6 +133,8 @@ function verifyPasswordHash(password, storedHash) {
 }
 
 async function verifyAdminPassword(password) {
+  if (typeof password !== 'string' || !password) return false;
+
   const setting = await Setting.findOne({ key: ADMIN_PASSWORD_KEY });
 
   if (setting && setting.value) {
@@ -100,44 +144,10 @@ async function verifyAdminPassword(password) {
   return timingSafeStringEqual(password, ADMIN_PASSWORD);
 }
 
-function sendCalendarEvent(res, eventName, data) {
-  res.write(`event: ${eventName}\n`);
-  res.write(`data: ${JSON.stringify(data)}\n\n`);
-}
+/* ---------- Admin session cookie (HMAC-signed, expiring) ---------- */
 
-function broadcastCalendarChange(reason) {
-  const payload = {
-    reason,
-    at: new Date().toISOString()
-  };
-
-  for (const client of eventClients) {
-    if (client.writableEnded) {
-      eventClients.delete(client);
-      continue;
-    }
-
-    try {
-      sendCalendarEvent(client, 'appointments-changed', payload);
-    } catch (err) {
-      eventClients.delete(client);
-    }
-  }
-}
-
-function parseCookies(req) {
-  const header = req.headers.cookie || '';
-  return Object.fromEntries(
-    header
-      .split(';')
-      .map(cookie => cookie.trim())
-      .filter(Boolean)
-      .map(cookie => {
-        const [name, ...value] = cookie.split('=');
-        return [name, decodeURIComponent(value.join('='))];
-      })
-  );
-}
+// Tokens issued before this moment are rejected (bumped when the password changes).
+let sessionsValidAfter = 0;
 
 function sign(value) {
   return crypto.createHmac('sha256', COOKIE_SECRET).update(value).digest('hex');
@@ -156,8 +166,36 @@ function isValidAdminToken(token) {
 
   const expected = sign(payload);
   if (signature.length !== expected.length) return false;
+  if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return false;
 
-  return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+  const issuedAt = Number(payload.split(':')[1]);
+  const maxAgeMs = ADMIN_SESSION_HOURS * 60 * 60 * 1000;
+  return Number.isFinite(issuedAt) && issuedAt >= sessionsValidAfter && Date.now() - issuedAt < maxAgeMs;
+}
+
+function parseCookies(req) {
+  const header = req.headers.cookie || '';
+  const cookies = {};
+
+  for (const part of header.split(';')) {
+    const [name, ...value] = part.trim().split('=');
+    if (!name) continue;
+    try {
+      cookies[name] = decodeURIComponent(value.join('='));
+    } catch {
+      cookies[name] = value.join('=');
+    }
+  }
+
+  return cookies;
+}
+
+function setAdminCookie(req, res, value, maxAgeSeconds) {
+  const secure = isProduction || req.secure ? '; Secure' : '';
+  res.setHeader(
+    'Set-Cookie',
+    `${ADMIN_COOKIE}=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${secure}`
+  );
 }
 
 function isAdmin(req) {
@@ -168,7 +206,6 @@ function requireAdminApi(req, res, next) {
   if (!isAdmin(req)) {
     return res.status(401).json({ success: false, message: 'Admin login required' });
   }
-
   next();
 }
 
@@ -176,79 +213,41 @@ function requireAdminPage(req, res, next) {
   if (!isAdmin(req)) {
     return res.redirect('/login.html');
   }
-
   next();
 }
 
-function validateBarber(barber) {
-  return BARBERS.includes(barber);
+/* ---------- Real-time updates (Server-Sent Events) ---------- */
+
+const MAX_EVENT_CLIENTS = 500;
+const eventClients = new Set();
+
+function sendCalendarEvent(res, eventName, data) {
+  res.write(`event: ${eventName}\n`);
+  res.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
-function parseStartDate(start) {
-  const startDate = new Date(start);
-  return Number.isNaN(startDate.getTime()) ? null : startDate;
-}
+function broadcastCalendarChange(reason) {
+  const payload = { reason, at: new Date().toISOString() };
 
-function validateSlot(barber, startDate) {
-  if (!validateBarber(barber)) {
-    return 'Unknown barber.';
-  }
-
-  if (!startDate) {
-    return 'Invalid appointment time.';
-  }
-
-  const now = new Date();
-  const hour = startDate.getHours();
-  const minute = startDate.getMinutes();
-
-  if (startDate < now) {
-    return 'Cannot book an appointment in the past.';
-  }
-
-  if (hour < BUSINESS_START_HOUR || hour >= BUSINESS_END_HOUR || !SLOT_MINUTES.includes(minute)) {
-    return 'Appointment must be during business hours on a 30-minute slot.';
-  }
-
-  if (startDate.getSeconds() !== 0 || startDate.getMilliseconds() !== 0) {
-    return 'Appointment time must be an exact slot.';
-  }
-
-  return null;
-}
-
-async function bookAppointmentSlot(barber, startDate, customer) {
-  const existing = await Appointment.findOne({ barber, start: startDate });
-
-  if (existing) {
-    if (existing.customer) {
-      return null;
+  for (const client of eventClients) {
+    if (client.writableEnded) {
+      eventClients.delete(client);
+      continue;
     }
 
-    return Appointment.findOneAndUpdate(
-      { _id: existing._id, customer: null },
-      { customer },
-      { new: true }
-    );
-  }
-
-  const endDate = new Date(startDate);
-  endDate.setMinutes(endDate.getMinutes() + 30);
-
-  try {
-    return await Appointment.create({
-      barber,
-      start: startDate,
-      end: endDate,
-      customer
-    });
-  } catch (err) {
-    if (err && err.code === 11000) {
-      return null;
+    try {
+      sendCalendarEvent(client, 'appointments-changed', payload);
+    } catch {
+      eventClients.delete(client);
     }
-
-    throw err;
   }
+}
+
+/* ---------- Helpers ---------- */
+
+function parseDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
 function toPublicAppointment(appointment) {
@@ -261,81 +260,55 @@ function toPublicAppointment(appointment) {
   };
 }
 
-function startOfDay(date) {
-  const day = new Date(date);
-  day.setHours(0, 0, 0, 0);
-  return day;
-}
+async function bookAppointmentSlot(barber, startDate, customer) {
+  const booked = await Appointment.findOneAndUpdate(
+    { barber, start: startDate, customer: null },
+    { customer },
+    { returnDocument: 'after' }
+  );
 
-function buildRange() {
-  const rangeStart = startOfDay(new Date());
-  const rangeEnd = new Date(rangeStart);
-  rangeEnd.setDate(rangeEnd.getDate() + BOOKING_WINDOW_DAYS);
-  return { rangeStart, rangeEnd };
-}
+  if (booked) return booked;
 
-async function ensureFutureAppointments() {
-  const { rangeStart } = buildRange();
-  const operations = [];
-
-  for (let dayOffset = 0; dayOffset < BOOKING_WINDOW_DAYS; dayOffset++) {
-    for (let hour = BUSINESS_START_HOUR; hour < BUSINESS_END_HOUR; hour++) {
-      for (const minute of SLOT_MINUTES) {
-        const start = new Date(rangeStart);
-        start.setDate(rangeStart.getDate() + dayOffset);
-        start.setHours(hour, minute, 0, 0);
-
-        const end = new Date(start);
-        end.setMinutes(start.getMinutes() + 30);
-
-        for (const barber of BARBERS) {
-          operations.push({
-            updateOne: {
-              filter: { barber, start },
-              update: {
-                $setOnInsert: {
-                  barber,
-                  start,
-                  end,
-                  customer: null
-                }
-              },
-              upsert: true
-            }
-          });
-        }
-      }
-    }
-  }
-
-  if (operations.length > 0) {
-    await Appointment.bulkWrite(operations, { ordered: false });
+  // No empty slot document: create one only if nothing exists at that time.
+  try {
+    return await Appointment.create({
+      barber,
+      start: startDate,
+      end: addMinutes(startDate, SLOT_LENGTH_MINUTES),
+      customer
+    });
+  } catch (err) {
+    if (err && err.code === 11000) return null; // already booked
+    throw err;
   }
 }
 
-app.get('/appointments/:barber', async (req, res) => {
-  const barber = req.params.barber;
+function asyncRoute(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
 
-  if (!validateBarber(barber)) {
+/* ---------- Public routes ---------- */
+
+app.get('/healthz', (req, res) => {
+  res.json({ ok: true, db: mongoose.connection.readyState === 1 });
+});
+
+app.get('/appointments/:barber', asyncRoute(async (req, res) => {
+  const { barber } = req.params;
+
+  if (!BARBERS.includes(barber)) {
     return res.status(404).json({ success: false, message: 'Unknown barber' });
   }
 
-  try {
-    await ensureFutureAppointments();
-    const { rangeStart, rangeEnd } = buildRange();
-
-    const appointments = await Appointment.find({
-      barber,
-      start: { $gte: rangeStart, $lt: rangeEnd }
-    }).sort({ start: 1 });
-
-    res.json(appointments.map(toPublicAppointment));
-  } catch (err) {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
+  const appointments = await findAppointmentsInWindow({ barber });
+  res.json(appointments.map(toPublicAppointment));
+}));
 
 app.get('/api/events', (req, res) => {
+  if (eventClients.size >= MAX_EVENT_CLIENTS) {
+    return res.status(503).end();
+  }
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -355,189 +328,137 @@ app.get('/api/events', (req, res) => {
   });
 });
 
-app.get('/api/admin/appointments/:barber', requireAdminApi, async (req, res) => {
-  const barber = req.params.barber;
+app.post('/api/book', bookingLimiter, asyncRoute(async (req, res) => {
+  const { barber, start } = req.body;
+  const customer = normalizeCustomerName(req.body.customer);
 
-  if (!validateBarber(barber)) {
-    return res.status(404).json({ success: false, message: 'Unknown barber' });
-  }
-
-  try {
-    await ensureFutureAppointments();
-    const { rangeStart, rangeEnd } = buildRange();
-
-    const appointments = await Appointment.find({
-      barber,
-      start: { $gte: rangeStart, $lt: rangeEnd }
-    }).sort({ start: 1 });
-
-    res.json(appointments);
-  } catch (err) {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-app.post('/api/admin/login', async (req, res) => {
-  const { password } = req.body;
-
-  try {
-    const passwordIsValid = await verifyAdminPassword(password);
-
-    if (!passwordIsValid) {
-      return res.status(401).json({ success: false, message: 'Incorrect password' });
-    }
-
-    const secure = process.env.NODE_ENV === 'production' || req.secure ? '; Secure' : '';
-    res.setHeader(
-      'Set-Cookie',
-      `${ADMIN_COOKIE}=${encodeURIComponent(createAdminToken())}; HttpOnly; SameSite=Lax; Path=/${secure}`
-    );
-    res.json({ success: true });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, message: 'Server error' });
-  }
-});
-
-app.post('/api/admin/logout', (req, res) => {
-  const secure = process.env.NODE_ENV === 'production' || req.secure ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `${ADMIN_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
-  res.json({ success: true });
-});
-
-app.post('/api/admin/password', requireAdminApi, async (req, res) => {
-  const { currentPassword, newPassword } = req.body;
-
-  if (!currentPassword || !newPassword) {
-    return res.status(400).json({ success: false, message: 'Current password and new password are required' });
-  }
-
-  if (String(newPassword).length < 6) {
-    return res.status(400).json({ success: false, message: 'New password must be at least 6 characters' });
-  }
-
-  try {
-    const passwordIsValid = await verifyAdminPassword(currentPassword);
-
-    if (!passwordIsValid) {
-      return res.status(401).json({ success: false, message: 'Current password is incorrect' });
-    }
-
-    await Setting.findOneAndUpdate(
-      { key: ADMIN_PASSWORD_KEY },
-      {
-        value: hashPassword(newPassword),
-        updatedAt: new Date()
-      },
-      { upsert: true, new: true }
-    );
-
-    res.json({ success: true, message: 'Password changed' });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, message: 'Server error' });
-  }
-});
-
-app.post('/api/book', async (req, res) => {
-  const { barber, start, customer } = req.body;
-
-  if (!barber || !start || !customer) {
+  if (!barber || !start || !req.body.customer) {
     return res.status(400).json({ success: false, message: 'barber, start, and customer are required' });
   }
 
-  const startDate = parseStartDate(start);
+  if (!customer) {
+    return res.status(400).json({ success: false, message: 'Customer name must be 2-60 characters.' });
+  }
+
+  const startDate = parseDate(start);
   const slotError = validateSlot(barber, startDate);
 
   if (slotError) {
     return res.status(400).json({ success: false, message: slotError });
   }
 
-  try {
-    await ensureFutureAppointments();
+  await refreshSlots();
+  const appointment = await bookAppointmentSlot(barber, startDate, customer);
 
-    const appointment = await bookAppointmentSlot(barber, startDate, customer);
-
-    if (appointment) {
-      broadcastCalendarChange('booked');
-      res.json({ success: true, message: 'Appointment booked!', appointment });
-    } else {
-      res.status(400).json({ success: false, message: 'Slot is not available or already booked.' });
-    }
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, message: 'Server error' });
+  if (!appointment) {
+    return res.status(400).json({ success: false, message: 'Slot is not available or already booked.' });
   }
+
+  broadcastCalendarChange('booked');
+  res.json({ success: true, message: 'Appointment booked!', appointment: toPublicAppointment(appointment) });
+}));
+
+/* ---------- Admin routes ---------- */
+
+app.post('/api/admin/login', loginLimiter, asyncRoute(async (req, res) => {
+  if (!(await verifyAdminPassword(req.body.password))) {
+    return res.status(401).json({ success: false, message: 'Incorrect password' });
+  }
+
+  setAdminCookie(req, res, createAdminToken(), ADMIN_SESSION_HOURS * 60 * 60);
+  res.json({ success: true });
+}));
+
+app.post('/api/admin/logout', (req, res) => {
+  setAdminCookie(req, res, '', 0);
+  res.json({ success: true });
 });
 
-app.post('/api/appointments', requireAdminApi, async (req, res) => {
+app.post('/api/admin/password', requireAdminApi, loginLimiter, asyncRoute(async (req, res) => {
+  const { currentPassword, newPassword } = req.body;
+
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ success: false, message: 'Current password and new password are required' });
+  }
+
+  if (String(newPassword).length < MIN_PASSWORD_LENGTH) {
+    return res.status(400).json({ success: false, message: `New password must be at least ${MIN_PASSWORD_LENGTH} characters` });
+  }
+
+  if (!(await verifyAdminPassword(currentPassword))) {
+    return res.status(401).json({ success: false, message: 'Current password is incorrect' });
+  }
+
+  const changedAt = new Date();
+  await Setting.findOneAndUpdate(
+    { key: ADMIN_PASSWORD_KEY },
+    { value: hashPassword(String(newPassword)), updatedAt: changedAt },
+    { upsert: true, returnDocument: 'after' }
+  );
+
+  // Log out every other session, keep this one signed in.
+  sessionsValidAfter = changedAt.getTime();
+  setAdminCookie(req, res, createAdminToken(), ADMIN_SESSION_HOURS * 60 * 60);
+  res.json({ success: true, message: 'Password changed' });
+}));
+
+app.get('/api/admin/appointments/:barber', requireAdminApi, asyncRoute(async (req, res) => {
+  const { barber } = req.params;
+
+  if (!BARBERS.includes(barber)) {
+    return res.status(404).json({ success: false, message: 'Unknown barber' });
+  }
+
+  res.json(await findAppointmentsInWindow({ barber }));
+}));
+
+app.get('/api/appointments', requireAdminApi, asyncRoute(async (req, res) => {
+  res.json(await findAppointmentsInWindow());
+}));
+
+app.post('/api/appointments', requireAdminApi, asyncRoute(async (req, res) => {
   const { barber, start, end } = req.body;
 
   if (!barber || !start || !end) {
     return res.status(400).json({ success: false, message: 'barber, start, and end are required' });
   }
 
-  const startDate = parseStartDate(start);
-  const endDate = parseStartDate(end);
+  const startDate = parseDate(start);
+  const endDate = parseDate(end);
   const slotError = validateSlot(barber, startDate);
 
-  if (slotError || !endDate) {
+  if (slotError || !endDate || endDate <= startDate) {
     return res.status(400).json({ success: false, message: slotError || 'Invalid appointment end time.' });
   }
 
   try {
-    const exists = await Appointment.findOne({ barber, start: startDate });
-    if (exists) {
+    const appointment = await Appointment.create({ barber, start: startDate, end: endDate, customer: null });
+    broadcastCalendarChange('slot-created');
+    res.status(201).json({ success: true, message: 'Appointment slot created', appointment });
+  } catch (err) {
+    if (err && err.code === 11000) {
       return res.status(400).json({ success: false, message: 'Appointment slot already exists' });
     }
-
-    const newAppointment = new Appointment({
-      barber,
-      start: startDate,
-      end: endDate,
-      customer: null
-    });
-
-    await newAppointment.save();
-    broadcastCalendarChange('slot-created');
-
-    res.status(201).json({ success: true, message: 'Appointment slot created', appointment: newAppointment });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, message: 'Server error' });
+    throw err;
   }
-});
+}));
 
-app.delete('/api/cancel/:id', requireAdminApi, async (req, res) => {
-  const id = req.params.id;
+app.delete('/api/cancel/:id', requireAdminApi, asyncRoute(async (req, res) => {
+  const { id } = req.params;
 
-  try {
-    const result = await Appointment.findByIdAndUpdate(id, { customer: null });
-    if (result) {
-      broadcastCalendarChange('cancelled');
-      res.json({ success: true, message: 'Booking cancelled.' });
-    } else {
-      res.status(404).json({ success: false, message: 'Appointment not found.' });
-    }
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error' });
+  if (!mongoose.isValidObjectId(id)) {
+    return res.status(400).json({ success: false, message: 'Invalid appointment id.' });
   }
-});
 
-app.get('/api/appointments', requireAdminApi, async (req, res) => {
-  try {
-    await ensureFutureAppointments();
-    const { rangeStart, rangeEnd } = buildRange();
+  const result = await Appointment.findByIdAndUpdate(id, { customer: null });
 
-    const appointments = await Appointment.find({
-      start: { $gte: rangeStart, $lt: rangeEnd }
-    }).sort({ barber: 1, start: 1 });
-
-    res.json(appointments);
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Failed to fetch appointments' });
+  if (!result) {
+    return res.status(404).json({ success: false, message: 'Appointment not found.' });
   }
-});
+
+  broadcastCalendarChange('cancelled');
+  res.json({ success: true, message: 'Booking cancelled.' });
+}));
 
 app.get('/admin.html', requireAdminPage, (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'admin.html'));
@@ -545,12 +466,35 @@ app.get('/admin.html', requireAdminPage, (req, res) => {
 
 app.use(express.static(path.join(__dirname, 'public')));
 
-app.listen(port, async () => {
+app.use((err, req, res, next) => {
+  console.error(err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ success: false, message: 'Server error' });
+});
+
+/* ---------- Startup ---------- */
+
+async function start() {
+  await mongoose.connect(MONGODB_URI);
+  console.log('Connected to MongoDB');
+
+  const passwordSetting = await Setting.findOne({ key: ADMIN_PASSWORD_KEY });
+  if (passwordSetting && passwordSetting.updatedAt) {
+    sessionsValidAfter = passwordSetting.updatedAt.getTime();
+  }
+
   try {
-    await ensureFutureAppointments();
+    await refreshSlots();
   } catch (err) {
     console.error('Failed to prepare appointment slots:', err);
   }
 
-  console.log(`Server running on http://localhost:${port}`);
+  app.listen(port, () => {
+    console.log(`Server running on http://localhost:${port}`);
+  });
+}
+
+start().catch(err => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
 });

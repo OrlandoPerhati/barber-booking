@@ -1,7 +1,7 @@
 # Haircut Time: Barber Booking App
 
 [![CI](https://github.com/OrlandoPerhati/barber-booking/actions/workflows/ci.yml/badge.svg)](https://github.com/OrlandoPerhati/barber-booking/actions/workflows/ci.yml)
-![Node](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)
+![Node](https://img.shields.io/badge/node-%3E%3D20.19-339933?logo=node.js&logoColor=white)
 ![Express](https://img.shields.io/badge/Express-5-000000?logo=express)
 ![MongoDB](https://img.shields.io/badge/MongoDB-Mongoose%209-47A248?logo=mongodb&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -72,7 +72,7 @@ An online booking system for a two-barber shop in Tirana. Customers pick a barbe
 
 ## Getting started
 
-**Prerequisites:** Node.js 20+ and a MongoDB database (a free [MongoDB Atlas](https://www.mongodb.com/atlas) cluster works).
+**Prerequisites:** Node.js 20.19+ and a MongoDB database (a free [MongoDB Atlas](https://www.mongodb.com/atlas) cluster works).
 
 ```bash
 git clone https://github.com/OrlandoPerhati/barber-booking.git
